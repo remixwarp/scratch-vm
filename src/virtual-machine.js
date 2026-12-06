@@ -1088,6 +1088,171 @@ class VirtualMachine extends EventEmitter {
         );
     }
 
+    // ============================================================================
+    // 流式（逐角色）加载 API —— .rj / .rj2 分片作品「读一个、往编辑器里装一个」
+    // ============================================================================
+    // 与 deserializeProject（一次性把整个 project.json 的 targets 全部解析、
+    // 再统一 install）不同，这三段把 sb3.deserialize 内部的原子步骤拆开暴露：
+    //   beginProgressiveLoad()                     —— 清场 + 准备扩展收集器
+    //   parseAndInstallTargetProgressive(...)      —— 解析并注入单个 target，立即刷新编辑器
+    //   finalizeProgressiveLoad(...)               —— 排序 / 监视器 / 收尾刷新
+    // 这样 GUI 侧每读到一个角色分片就调用 install 一段，编辑器里的角色卡片、
+    // 造型/声音 tab、脚本区积木就会一个个真实地长出来，而且立刻可点选、可操作。
+    // 底层复用的仍是同一个 sb3.js 的 parseScratchAssets / parseScratchObject，
+    // 因此数据模型与标准 sb3 完全一致，不丢任何信息；标准加载路径不受影响。
+
+    /**
+     * 开始一次流式加载：清空当前运行时，初始化本轮扩展收集器。
+     * 调用后应先用 parseAndInstallTargetProgressive 注入舞台（index 0），
+     * 再依次注入各角色；最后以 finalizeProgressiveLoad 收尾。
+     * @returns {{extensionIDs: Set, extensionURLs: Map}} 本轮扩展收集器（供调用方预览）
+     */
+    beginProgressiveLoad () {
+        this.clear();
+        // 复刻 deserializeProject 的初始化：origin、扩展收集器。
+        this.runtime.origin = null;
+        const extensions = {
+            extensionIDs: new Set(),
+            extensionURLs: new Map()
+        };
+        this._progressiveExtensions = extensions;
+        // 异步扩展先行就绪（与 installTargets 一致），避免逐角色注入时反复等待。
+        this._progressiveAsyncReady = this.extensionManager.allAsyncExtensionsLoaded();
+        return extensions;
+    }
+
+    /**
+     * 解析并注入一个 target 到运行时，并立即让编辑器真实组件刷新出它。
+     * 造型 / 声音对象在 parseScratchAssets 阶段就带名称建好（skin/data 为 null，
+     * 后续懒解码），因此造型 tab / 声音 tab 会先显示「有名称的空条目」，
+     * 脚本区则通过 emitWorkspaceUpdate 显示该角色已解析的积木灰块。
+     * @param {object} targetJSON 单个 sb3 target（含 blocks 等），会被就地修改（与 sb3.deserialize 一致）
+     * @param {JSZip} zip 资源视图（zip.file(name) -> entry）
+     * @param {object} [options]
+     * @param {boolean} [options.select=true] 是否把该 target 设为当前编辑目标并刷新脚本区
+     * @param {number} [options.index] 该 target 在角色名称表中的序号（决定层顺序）
+     * @param {number} [options.total] 目标总数（用于最后一个再补一次全局刷新）
+     * @returns {Promise<object>} 已注入的 RenderedTarget
+     */
+    async parseAndInstallTargetProgressive (targetJSON, zip, options = {}) {
+        const sb3 = require('./serialization/sb3');
+        const runtime = this.runtime;
+        const extensions = this._progressiveExtensions || {
+            extensionIDs: new Set(),
+            extensionURLs: new Map()
+        };
+        this._progressiveExtensions = extensions;
+
+        // 与 sb3.deserialize 一致：等待异步扩展、补 targetPaneOrder / layerOrder。
+        if (this._progressiveAsyncReady) {
+            await this._progressiveAsyncReady;
+            this._progressiveAsyncReady = null;
+        }
+        const index = typeof options.index === 'number' ? options.index : 0;
+        if (typeof targetJSON.targetPaneOrder !== 'number') targetJSON.targetPaneOrder = index;
+        // 保留项目自带的 layerOrder；没有则用名称表顺序。
+        if (typeof targetJSON.layerOrder !== 'number') targetJSON.layerOrder = index;
+
+        // ① 造型 / 声音元数据：同步建好带名称的空槽位（当前造型即时解码）。
+        const assets = sb3.parseScratchAssets(targetJSON, runtime, zip);
+        // ② 积木反序列化 + 创建 RenderedTarget（唯一名、变量、评论、扩展收集都在里面）。
+        const target = await sb3.parseScratchObject(targetJSON, runtime, extensions, zip, assets);
+        if (!target) return null;
+
+        // ③ 逐角色增量加载扩展：只加载这一个 target 新引入的扩展，避免一次性全量等待。
+        if (extensions.extensionIDs.size) {
+            await this._loadExtensions(extensions.extensionIDs, extensions.extensionURLs);
+        }
+
+        // ④ 注入运行时 + 唯一名（与 installTargets 完全一致的收尾）。
+        const seenSpriteNames = new Set(
+            runtime.targets
+                .filter(t => t && t.isSprite && t.isSprite())
+                .map(t => t.getName())
+                .filter(name => name)
+        );
+        runtime.addTarget(target);
+        target.updateAllDrawableProperties();
+        if (target.isSprite && target.isSprite()) {
+            const name = target.getName();
+            if (name && seenSpriteNames.has(name)) {
+                this.renameSprite(target.id, name);
+            }
+        }
+
+        // ⑤ 等当前造型解码（初始画面 / drawable 需要 skinId）。
+        await Promise.all((assets.eagerCostumePromises || []));
+
+        // ⑥ 让编辑器真实组件立即刷新：角色卡片 TARGETS_UPDATE + 脚本区 WORKSPACE_UPDATE。
+        //    setEditingTarget 会一次触发这两个事件；舞台阶段也照常 emit，保证角色列表随读随显。
+        const select = options.select !== false;
+        if (select) {
+            this.editingTarget = target;
+            this.emitTargetsUpdate(false);
+            this.emitWorkspaceUpdate();
+            runtime.setEditingTarget(target);
+        } else {
+            this.emitTargetsUpdate(false);
+        }
+        return target;
+    }
+
+    /**
+     * 流式加载收尾：把逐角色注入的结果整理成与 deserializeProject 一致的状态。
+     * @param {Array} [monitors] 监视器描述数组
+     * @param {object} [projectJSON] 完整 project.json（提供 extensionStorage / meta.origin）
+     * @param {object} [options]
+     * @param {boolean} [options.selectFirstSprite=true] 是否把第一个角色设为编辑目标
+     * @returns {object} {targets, extensions}
+     */
+    async finalizeProgressiveLoad (monitors, projectJSON, options = {}) {
+        const sb3 = require('./serialization/sb3');
+        const runtime = this.runtime;
+        const extensions = this._progressiveExtensions || {
+            extensionIDs: new Set(),
+            extensionURLs: new Map()
+        };
+        const targets = runtime.targets.filter(t => !!t);
+
+        // 与 sb3.deserialize 的收尾一致：层顺序排序、变量 ID 规范化、监视器。
+        runtime.executableTargets.sort((a, b) => a.layerOrder - b.layerOrder);
+        targets.forEach(t => {
+            delete t.layerOrder;
+        });
+        sb3.replaceUnsafeCharsInVariableIds(targets);
+        (monitors || []).forEach(monitorDesc =>
+            sb3.deserializeMonitor(monitorDesc, runtime, targets, extensions));
+        if (projectJSON && Object.prototype.hasOwnProperty.call(projectJSON, 'extensionStorage')) {
+            runtime.extensionStorage = projectJSON.extensionStorage;
+        }
+        if (projectJSON && projectJSON.meta && projectJSON.meta.origin) {
+            runtime.origin = projectJSON.meta.origin;
+        }
+
+        // 编辑目标：默认第一个角色（与 installTargets 的 wholeProject 行为一致）。
+        const selectFirstSprite = options.selectFirstSprite !== false;
+        if (selectFirstSprite && targets.length > 1) {
+            this.editingTarget = targets[1];
+        } else if (targets.length > 0) {
+            this.editingTarget = targets[0];
+        }
+        runtime.parseProjectOptions();
+
+        // 最终统一刷新一次，确保所有角色 / 积木 / 监视器都已就位。
+        this.emitTargetsUpdate(false);
+        this.emitWorkspaceUpdate();
+        if (this.editingTarget) runtime.setEditingTarget(this.editingTarget);
+        if (runtime.ioDevices && runtime.ioDevices.cloud) {
+            runtime.ioDevices.cloud.setStage(runtime.getTargetForStage());
+        }
+        // 首屏可交互后后台补齐其余造型缩略图（标准路径同款）。
+        this._backgroundPreloadCostumes(targets);
+
+        this._progressiveExtensions = null;
+        this._progressiveAsyncReady = null;
+        return {targets, extensions};
+    }
+
     /**
      * Add a sprite, this could be .sprite2 or .sprite3. Unpack and validate
      * such a file first.

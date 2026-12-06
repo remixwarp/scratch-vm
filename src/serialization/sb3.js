@@ -1715,5 +1715,13 @@ module.exports = {
     serializeBlocks: serializeBlocks,
     deserializeStandaloneBlocks: deserializeStandaloneBlocks,
     serializeStandaloneBlocks: serializeStandaloneBlocks,
-    getExtensionIdForOpcode: getExtensionIdForOpcode
+    getExtensionIdForOpcode: getExtensionIdForOpcode,
+    // —— 流式（逐角色）加载用的底层原子能力（.rj / .rj2 分片增量注入编辑器）——
+    // 这些函数原本只在 deserialize() 内部使用，这里仅做导出，函数体保持不变，
+    // 因此不会影响标准 sb3 / sb2 加载路径。调用方见 VirtualMachine 的
+    // beginProgressiveLoad / parseAndInstallTargetProgressive / finalizeProgressiveLoad。
+    parseScratchAssets: parseScratchAssets,
+    parseScratchObject: parseScratchObject,
+    deserializeMonitor: deserializeMonitor,
+    replaceUnsafeCharsInVariableIds: replaceUnsafeCharsInVariableIds
 };
