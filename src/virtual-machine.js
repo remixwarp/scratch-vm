@@ -19,6 +19,7 @@ const StringUtil = require('./util/string-util');
 const formatMessage = require('format-message');
 
 const Variable = require('./engine/variable');
+const Comment = require('./engine/comment');
 const newBlockIds = require('./util/new-block-ids');
 
 const {loadCostume} = require('./import/load-costume.js');
@@ -1251,6 +1252,81 @@ class VirtualMachine extends EventEmitter {
         this._progressiveExtensions = null;
         this._progressiveAsyncReady = null;
         return {targets, extensions};
+    }
+
+    /**
+     * 两阶段流式加载的第 2 步：把某个角色的积木「填进」先前建好的空壳 target。
+     * 空壳 target 由 parseAndInstallTargetProgressive 用「带名称的造型/声音槽位 +
+     * 空 blocks」先行注入，因此编辑器里角色卡片、造型 tab、声音 tab 早已可见可点；
+     * 本方法只负责把积木反序列化后灌进对应 target，并立即刷新脚本区灰块，
+     * 做到「读一份积木、显示一份积木」，而不是等所有积木读完再一次性铺满。
+     * @param {string} targetId 目标 target 的 id（parseAndInstallTargetProgressive 返回值.id）
+     * @param {object} blocksJSON sb3 压缩积木表 {blockId: blockJSON}
+     * @param {object} [commentsJSON] 评论表 {commentId: comment}
+     * @param {object} [options]
+     * @param {boolean} [options.select=true] 是否把该 target 设为编辑目标并刷新脚本区
+     * @returns {Promise<object|null>} 已填充积木的 target，找不到则 null
+     */
+    async fillTargetBlocksProgressive (targetId, blocksJSON, commentsJSON, options = {}) {
+        const sb3 = require('./serialization/sb3');
+        const runtime = this.runtime;
+        const extensions = this._progressiveExtensions || {
+            extensionIDs: new Set(),
+            extensionURLs: new Map()
+        };
+        this._progressiveExtensions = extensions;
+        const target = typeof targetId === 'string' ?
+            runtime.getTargetById(targetId) : targetId;
+        if (!target) return null;
+
+        const blocks = target.blocks;
+        const sourceBlocks = blocksJSON || {};
+
+        // 与 sb3.parseScratchObject 内部完全一致的积木反序列化路径。
+        sb3.deserializeBlocks(sourceBlocks);
+        for (const blockId in sourceBlocks) {
+            if (!Object.prototype.hasOwnProperty.call(sourceBlocks, blockId)) continue;
+            const blockJSON = sourceBlocks[blockId];
+            blocks.createBlock(blockJSON, {skipSideEffects: true});
+            const extensionID = sb3.getExtensionIdForOpcode(blockJSON.opcode);
+            if (extensionID) extensions.extensionIDs.add(extensionID);
+        }
+        blocks.resetCache();
+
+        // 评论挂回 target（与 parseScratchObject 一致）。
+        if (commentsJSON) {
+            for (const commentId in commentsJSON) {
+                if (!Object.prototype.hasOwnProperty.call(commentsJSON, commentId)) continue;
+                const c = commentsJSON[commentId];
+                const newComment = new Comment(
+                    commentId,
+                    c.text + (typeof c.extraText === 'string' ? c.extraText : ''),
+                    c.x, c.y, c.width, c.height, c.minimized
+                );
+                if (c.blockId) newComment.blockId = c.blockId;
+                target.comments[newComment.id] = newComment;
+            }
+        }
+        if (typeof blocks.updateTargetSpecificBlocks === 'function') {
+            blocks.updateTargetSpecificBlocks(target.isStage);
+        }
+
+        // 增量加载本角色新引入的扩展。
+        if (extensions.extensionIDs.size) {
+            await this._loadExtensions(extensions.extensionIDs, extensions.extensionURLs);
+        }
+
+        // 立即刷新脚本区：把该 target 的积木灰块显示出来。
+        const select = options.select !== false;
+        if (select) {
+            this.editingTarget = target;
+            this.emitTargetsUpdate(false);
+            this.emitWorkspaceUpdate();
+            runtime.setEditingTarget(target);
+        } else {
+            this.emitWorkspaceUpdate();
+        }
+        return target;
     }
 
     /**
